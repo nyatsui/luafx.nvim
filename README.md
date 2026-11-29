@@ -1,5 +1,7 @@
 # luafx.nvim
 
+[![test](https://github.com/nyatsui/luafx.nvim/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/nyatsui/luafx.nvim/actions/workflows/test.yml)
+
 A fast, zero-dependency, pure-Lua two-pane & tree file explorer for Neovim 0.11+, inspired by `defx.nvim`.
 
 ## Features
