@@ -17,7 +17,7 @@ end
 ---@return string
 function M.normalize(path)
   if not path or path == "" then
-    return M.normalize(uv.cwd() or ".")
+    return M.normalize(fn.getcwd() or uv.cwd() or ".")
   end
   local expanded = fn.expand(path)
   local norm = vim.fs.normalize(expanded)

@@ -585,7 +585,7 @@ function M.open(opts)
   local cfg = config.values
   config.setup_highlights()
 
-  local name = opts.buffer_name or cfg.buffer_name or "default"
+  local name = opts.buffer_name or cfg.buffer_name or ("tab" .. api.nvim_get_current_tabpage())
   local resume = opts.resume ~= false
   local split = opts.split or cfg.split or "no"
   local direction = opts.direction or cfg.direction or "topleft"
@@ -624,7 +624,7 @@ function M.open(opts)
     return existing
   end
 
-  local root = fs.normalize(opts.path or vim.uv.cwd() or ".")
+  local root = fs.normalize(opts.path or fn.getcwd() or vim.uv.cwd() or ".")
   local cols = config.parse_columns(opts.columns or cfg.columns)
   local show_ignored = opts.show_ignored_files
   if show_ignored == nil then

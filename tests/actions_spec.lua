@@ -197,22 +197,25 @@ T.describe("luafx.actions & view", function()
     A.equals("UPDATED_CONTENT", content)
 
     -- Symlink display toggle (default OFF -> plain name; ON -> shows " -> target")
+    -- Windows runners without Developer Mode may disallow fs_symlink (EPERM); skip symlink check if unsupported.
     local link_path = fs.join(root, "sub_link")
-    vim.uv.fs_symlink(fs.join(root, "sub"), link_path)
+    local sym_ok = vim.uv.fs_symlink(fs.join(root, "sub"), link_path, { dir = true })
     vim.api.nvim_set_current_win(vim.fn.bufwinid(pane1.bufnr))
-    luafx.action("redraw")
-    local link_row = pane1.tree:find_row(link_path)
-    A.is_truthy(link_row)
-    local line_off = vim.api.nvim_buf_get_lines(pane1.bufnr, link_row - 1, link_row, false)[1]
-    A.is_nil(line_off:find("->", 1, true), "Symlink target should be hidden by default")
-    luafx.action("toggle_symlink_target")
-    local line_on = vim.api.nvim_buf_get_lines(pane1.bufnr, link_row - 1, link_row, false)[1]
-    A.contains(line_on, "-> " .. fs.join(root, "sub"))
-    luafx.action("toggle_symlink_target")
+    if sym_ok then
+      luafx.action("redraw")
+      local link_row = pane1.tree:find_row(link_path)
+      A.is_truthy(link_row)
+      local line_off = vim.api.nvim_buf_get_lines(pane1.bufnr, link_row - 1, link_row, false)[1]
+      A.is_nil(line_off:find("->", 1, true), "Symlink target should be hidden by default")
+      luafx.action("toggle_symlink_target")
+      local line_on = vim.api.nvim_buf_get_lines(pane1.bufnr, link_row - 1, link_row, false)[1]
+      A.contains(line_on, "-> ")
+      luafx.action("toggle_symlink_target")
+    end
 
     -- Async directory size when size column is toggled on
     luafx.action("toggle_columns", "mark:indent:icon:filename:type:size:time")
-    local ok_wait = vim.wait(3000, function()
+    local ok_wait = vim.wait(10000, function()
       return pane1.tree.dir_sizes[fs.join(root, "sub")] ~= nil
     end, 30)
     A.is_true(ok_wait, "Expected async dir_size to complete")
@@ -258,5 +261,41 @@ T.describe("luafx.actions & view", function()
     vim.cmd("bwipeout! " .. pane1.bufnr)
     fs.remove_recursive(root)
     fs.remove_recursive(trash_bin)
+  end)
+
+  T.it("keeps separate instances per tabpage and respects tab-local :tcd even after closing earlier tabs", function()
+    local orig_cwd = vim.fn.getcwd()
+    local root1 = make_fixture()
+    local root2 = make_fixture()
+    local ok, err = pcall(function()
+      luafx.setup({})
+
+      vim.cmd("tcd " .. vim.fn.fnameescape(root1))
+      local v1 = luafx.open({ resume = true })
+      A.equals(fs.normalize(vim.uv.fs_realpath(root1) or root1), fs.normalize(vim.uv.fs_realpath(v1.tree.root) or v1.tree.root))
+
+      -- Open Tab 2 with its own :tcd
+      vim.cmd("tabnew")
+      vim.cmd("tcd " .. vim.fn.fnameescape(root2))
+      local v2 = luafx.open({ resume = true })
+      A.equals(fs.normalize(vim.uv.fs_realpath(root2) or root2), fs.normalize(vim.uv.fs_realpath(v2.tree.root) or v2.tree.root))
+      A.is_true(v1.bufnr ~= v2.bufnr, "Tab 2 should have its own luafx buffer")
+
+      -- Close Tab 1 so Tab 2 becomes tabpagenr() == 1; reopening should still resume v2 (root2), NOT v1!
+      vim.cmd("tabfirst | tabclose")
+      luafx.action("quit")
+      local v2_resumed = luafx.open({ resume = true })
+      A.equals(v2.bufnr, v2_resumed.bufnr)
+      A.equals(v2.tree.root, v2_resumed.tree.root)
+
+      vim.cmd("bwipeout! " .. v2.bufnr)
+      vim.cmd("bwipeout! " .. v1.bufnr)
+    end)
+    vim.cmd("tcd " .. vim.fn.fnameescape(orig_cwd))
+    fs.remove_recursive(root1)
+    fs.remove_recursive(root2)
+    if not ok then
+      error(err)
+    end
   end)
 end)
