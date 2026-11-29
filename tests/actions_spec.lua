@@ -1,0 +1,262 @@
+local luafx = require("luafx")
+local actions = require("luafx.actions")
+local fs = require("luafx.fs")
+local A = T.assert
+
+local function make_fixture()
+  local root = fs.normalize(vim.fn.tempname())
+  assert(vim.fn.mkdir(root, "p") == 1)
+  fs.mkdir(fs.join(root, "sub"))
+  fs.touch(fs.join(root, "sub", "child.lua"))
+  fs.touch(fs.join(root, "one.txt"))
+  fs.touch(fs.join(root, "two.txt"))
+  fs.touch(fs.join(root, ".dotfile"))
+  return root
+end
+
+local function with_inputs(queue, fn)
+  local orig = actions._input
+  local idx = 0
+  actions._input = function()
+    idx = idx + 1
+    return queue[idx] or ""
+  end
+  local ok, err = pcall(fn)
+  actions._input = orig
+  if not ok then
+    error(err)
+  end
+end
+
+local function with_chars(queue, fn)
+  local orig = actions._getchar
+  local idx = 0
+  actions._getchar = function()
+    idx = idx + 1
+    return queue[idx] or ""
+  end
+  local ok, err = pcall(fn)
+  actions._getchar = orig
+  if not ok then
+    error(err)
+  end
+end
+
+T.describe("luafx.actions & view", function()
+  T.it("opens full view, navigates directories, expands trees, and toggles columns", function()
+    local root = make_fixture()
+    luafx.setup({ columns = { "mark", "indent", "icon", "filename" } })
+
+    local view = luafx.open({ path = root, buffer_name = "test_nav", resume = false })
+    A.equals("luafx", vim.bo[view.bufnr].filetype)
+    A.equals(2, view:get_cursor_row())
+    A.is_true(luafx.is_directory())
+    A.equals("sub", luafx.get_item().name)
+
+    -- Toggle tree expand with open_or_close_tree
+    luafx.action("open_or_close_tree")
+    A.equals(5, #view.tree.items)
+    A.equals("child.lua", view.tree.items[3].name)
+    luafx.action("open_or_close_tree")
+    A.equals(4, #view.tree.items)
+
+    -- Enter sub with open_directory, then return to parent with cd("..")
+    luafx.action("open_directory")
+    A.equals(fs.join(root, "sub"), view.tree.root)
+    A.equals("child.lua", luafx.get_item().name)
+
+    luafx.action("cd", { ".." })
+    A.equals(root, view.tree.root)
+    A.equals("sub", luafx.get_item().name) -- restored cursor onto sub!
+
+    -- Toggle columns to include type:size:time and back
+    luafx.action("toggle_columns", "mark:indent:icon:filename:type:size:time")
+    A.equals(7, #view.columns)
+    local line2 = vim.api.nvim_buf_get_lines(view.bufnr, 1, 2, false)[1]
+    A.contains(line2, "dir")
+    luafx.action("toggle_columns", "mark:indent:icon:filename:type:size:time")
+    A.equals(4, #view.columns)
+
+    -- Toggle ignored files
+    luafx.action("toggle_ignored_files")
+    A.is_truthy(view.tree:find_row(fs.join(root, ".dotfile")))
+
+    luafx.action("quit")
+    vim.cmd("bwipeout! " .. view.bufnr)
+    fs.remove_recursive(root)
+  end)
+
+  T.it("supports select+move, copy/move/paste across two panes, rename, new files, yank, and trash", function()
+    local root = make_fixture()
+    local trash_bin = fs.normalize(vim.fn.tempname())
+    assert(vim.fn.mkdir(trash_bin, "p") == 1)
+
+    luafx.setup({
+      trash_command = function(path)
+        return fs.move_entry(path, fs.join(trash_bin, fs.basename(path)))
+      end,
+    })
+
+    local pane1 = luafx.open({ path = root, buffer_name = "pane1", resume = false })
+
+    -- Select one.txt (row 3) with move=1, then two.txt (row 4)
+    pane1:set_cursor_row(3)
+    luafx.action("toggle_select", { move = 1 })
+    A.equals(4, pane1:get_cursor_row())
+    luafx.action("toggle_select", { move = 1 })
+    A.equals(2, #pane1.tree:get_targets(1))
+
+    -- Copy both selected files
+    luafx.action("copy")
+    A.equals("copy", actions.clipboard.mode)
+    A.equals(2, #actions.clipboard.paths)
+
+    -- Open second pane inside sub/ and paste
+    local pane2 = luafx.open({ path = fs.join(root, "sub"), split = "vertical", buffer_name = "pane2", resume = false })
+    luafx.action("paste")
+    A.is_true(fs.exists(fs.join(root, "sub", "one.txt")))
+    A.is_true(fs.exists(fs.join(root, "sub", "two.txt")))
+
+    -- New file, new directory, new_multiple_files
+    with_inputs({ "created.lua" }, function()
+      luafx.action("new_file")
+    end)
+    A.is_true(fs.exists(fs.join(root, "sub", "created.lua")))
+
+    with_inputs({ "newdir" }, function()
+      luafx.action("new_directory")
+    end)
+    A.is_true(fs.is_dir(fs.join(root, "sub", "newdir")))
+
+    with_inputs({ "multi1.txt multi2/ multi3.lua" }, function()
+      luafx.action("new_multiple_files")
+    end)
+    A.is_true(fs.exists(fs.join(root, "sub", "multi1.txt")))
+    A.is_true(fs.is_dir(fs.join(root, "sub", "multi2")))
+    A.is_true(fs.exists(fs.join(root, "sub", "multi3.lua")))
+
+    -- Rename multi1.txt -> renamed.txt
+    pane2:set_cursor_row(pane2.tree:find_row(fs.join(root, "sub", "multi1.txt")))
+    with_inputs({ "renamed.txt" }, function()
+      luafx.action("rename")
+    end)
+    A.is_false(fs.exists(fs.join(root, "sub", "multi1.txt")))
+    A.is_true(fs.exists(fs.join(root, "sub", "renamed.txt")))
+
+    -- Yank filename (:t) and full path
+    luafx.action("yank_path", ":t")
+    A.equals("renamed.txt", vim.fn.getreg('"'))
+    luafx.action("yank_path")
+    A.equals(fs.join(root, "sub", "renamed.txt"), vim.fn.getreg('"'))
+
+    -- Trash renamed.txt with single-key confirm ('n' cancels, 'y' confirms without Enter)
+    with_chars({ "n" }, function()
+      luafx.action("remove_trash")
+    end)
+    A.is_true(fs.exists(fs.join(root, "sub", "renamed.txt")))
+
+    with_chars({ "y" }, function()
+      luafx.action("remove_trash")
+    end)
+    A.is_false(fs.exists(fs.join(root, "sub", "renamed.txt")))
+    A.is_true(fs.exists(fs.join(trash_bin, "renamed.txt")))
+
+    -- Paste collision: (c)ancel, (r)ename, and (o)verwrite
+    pane2:set_cursor_row(pane2.tree:find_row(fs.join(root, "sub", "one.txt")))
+    luafx.action("copy")
+    -- 1) Cancel with 'c'
+    with_chars({ "c" }, function()
+      luafx.action("paste")
+    end)
+    A.is_false(fs.exists(fs.join(root, "sub", "one_copy.txt")))
+
+    -- 2) Rename with 'r' -> "two.txt" (collides) -> 'r' -> "one_copy.txt" (succeeds)
+    with_chars({ "r", "r" }, function()
+      with_inputs({ "two.txt", "one_copy.txt" }, function()
+        luafx.action("paste")
+      end)
+    end)
+    A.is_true(fs.exists(fs.join(root, "sub", "one_copy.txt")))
+    A.is_true(fs.exists(fs.join(root, "sub", "one.txt")))
+
+    -- 3) Overwrite cross-dir with 'o'
+    local fd_src = assert(vim.uv.fs_open(fs.join(root, "one.txt"), "w", 420))
+    vim.uv.fs_write(fd_src, "UPDATED_CONTENT")
+    vim.uv.fs_close(fd_src)
+    vim.api.nvim_set_current_win(vim.fn.bufwinid(pane1.bufnr))
+    pane1:set_cursor_row(pane1.tree:find_row(fs.join(root, "one.txt")))
+    luafx.action("copy")
+    vim.api.nvim_set_current_win(vim.fn.bufwinid(pane2.bufnr))
+    with_chars({ "o" }, function()
+      luafx.action("paste")
+    end)
+    local fd_chk = assert(vim.uv.fs_open(fs.join(root, "sub", "one.txt"), "r", 438))
+    local st_chk = assert(vim.uv.fs_fstat(fd_chk))
+    local content = vim.uv.fs_read(fd_chk, st_chk.size, 0)
+    vim.uv.fs_close(fd_chk)
+    A.equals("UPDATED_CONTENT", content)
+
+    -- Symlink display toggle (default OFF -> plain name; ON -> shows " -> target")
+    local link_path = fs.join(root, "sub_link")
+    vim.uv.fs_symlink(fs.join(root, "sub"), link_path)
+    vim.api.nvim_set_current_win(vim.fn.bufwinid(pane1.bufnr))
+    luafx.action("redraw")
+    local link_row = pane1.tree:find_row(link_path)
+    A.is_truthy(link_row)
+    local line_off = vim.api.nvim_buf_get_lines(pane1.bufnr, link_row - 1, link_row, false)[1]
+    A.is_nil(line_off:find("->", 1, true), "Symlink target should be hidden by default")
+    luafx.action("toggle_symlink_target")
+    local line_on = vim.api.nvim_buf_get_lines(pane1.bufnr, link_row - 1, link_row, false)[1]
+    A.contains(line_on, "-> " .. fs.join(root, "sub"))
+    luafx.action("toggle_symlink_target")
+
+    -- Async directory size when size column is toggled on
+    luafx.action("toggle_columns", "mark:indent:icon:filename:type:size:time")
+    local ok_wait = vim.wait(3000, function()
+      return pane1.tree.dir_sizes[fs.join(root, "sub")] ~= nil
+    end, 30)
+    A.is_true(ok_wait, "Expected async dir_size to complete")
+    vim.wait(100) -- let debounced redraw flush
+    local sub_row = pane1.tree:find_row(fs.join(root, "sub"))
+    local sub_line = vim.api.nvim_buf_get_lines(pane1.bufnr, sub_row - 1, sub_row, false)[1]
+    A.is_nil(sub_line:find("...", 1, true), "Directory size should replace placeholder")
+    luafx.action("toggle_columns", "mark:indent:icon:filename:type:size:time")
+    vim.api.nvim_set_current_win(vim.fn.bufwinid(pane2.bufnr))
+
+    -- Sort action: interactive 's' (size desc), 'r' (reverse -> asc), and programmatic "filename"
+    local fd_big = assert(vim.uv.fs_open(fs.join(root, "sub", "two.txt"), "w", 420))
+    vim.uv.fs_write(fd_big, "0123456789abcdef")
+    vim.uv.fs_close(fd_big)
+    with_chars({ "s" }, function()
+      luafx.action("sort")
+    end)
+    A.equals("size", pane2.tree.sort)
+    A.equals("desc", pane2.tree.sort_order)
+    local root_line = vim.api.nvim_buf_get_lines(pane2.bufnr, 0, 1, false)[1]
+    A.contains(root_line, "[size ↓]")
+
+    with_chars({ "r" }, function()
+      luafx.action("sort")
+    end)
+    A.equals("asc", pane2.tree.sort_order)
+
+    luafx.action("sort", { by = "filename", order = "asc" })
+    A.equals("filename", pane2.tree.sort)
+    A.equals("asc", pane2.tree.sort_order)
+
+    -- Move child.lua back up to root via pane1
+    pane2:set_cursor_row(pane2.tree:find_row(fs.join(root, "sub", "child.lua")))
+    luafx.action("move")
+    vim.api.nvim_set_current_win(vim.fn.bufwinid(pane1.bufnr))
+    pane1:set_cursor_row(3)
+    luafx.action("paste")
+    A.is_false(fs.exists(fs.join(root, "sub", "child.lua")))
+    A.is_true(fs.exists(fs.join(root, "child.lua")))
+
+    -- Clean up
+    vim.cmd("bwipeout! " .. pane2.bufnr)
+    vim.cmd("bwipeout! " .. pane1.bufnr)
+    fs.remove_recursive(root)
+    fs.remove_recursive(trash_bin)
+  end)
+end)
