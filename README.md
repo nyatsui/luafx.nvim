@@ -45,3 +45,8 @@ make test
 ## License
 
 [MIT](LICENSE)
+
+## Acknowledgements
+
+This plugin is deeply inspired by [Shougo/defx.nvim](https://github.com/Shougo/defx.nvim). Many thanks to Shougo for designing such a thoughtful, fast, and ergonomic two-pane & tree file explorer workflow that shaped `luafx.nvim`.
+
