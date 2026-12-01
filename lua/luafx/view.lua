@@ -498,6 +498,43 @@ local function apply_window_options(view, opts)
   end
 end
 
+local SAVED_WIN_OPTS = {
+  "cursorline",
+  "wrap",
+  "number",
+  "relativenumber",
+  "signcolumn",
+  "foldcolumn",
+  "spell",
+}
+
+---@param win integer
+---@return table<string, any>
+local function capture_win_opts(win)
+  local saved = {}
+  if api.nvim_win_is_valid(win) then
+    for _, opt in ipairs(SAVED_WIN_OPTS) do
+      saved[opt] = vim.wo[win][opt]
+    end
+  end
+  return saved
+end
+
+---@param win integer
+---@param saved? table<string, any>
+function M.restore_win_opts(win, saved)
+  if not saved or not api.nvim_win_is_valid(win) then
+    return
+  end
+  for _, opt in ipairs(SAVED_WIN_OPTS) do
+    if saved[opt] ~= nil then
+      pcall(function()
+        vim.wo[win][opt] = saved[opt]
+      end)
+    end
+  end
+end
+
 ---@param view LuafxView
 ---@param opts table
 local function open_window_for_view(view, opts)
@@ -515,6 +552,7 @@ local function open_window_for_view(view, opts)
   if not views_by_buf[cur_buf] then
     view.prev_win = cur_win
     view.prev_buf = cur_buf
+    view.prev_win_opts = capture_win_opts(cur_win)
   end
 
   local split = opts.split or view.split or "no"

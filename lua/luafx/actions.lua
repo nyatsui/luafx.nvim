@@ -142,6 +142,8 @@ local function open_file_path(view, path, open_cmd)
       else
         vim.cmd("rightbelow vsplit")
       end
+    else
+      view_mod.restore_win_opts(api.nvim_get_current_win(), view.prev_win_opts)
     end
     vim.cmd("drop " .. escaped)
     return
@@ -161,6 +163,9 @@ local function open_file_path(view, path, open_cmd)
     else
       vim.cmd("rightbelow vsplit")
     end
+  else
+    -- split="no" で既存ウィンドウをそのまま使っていた場合は元のウィンドウ設定を復元
+    view_mod.restore_win_opts(api.nvim_get_current_win(), view.prev_win_opts)
   end
   vim.cmd("edit " .. escaped)
 end
@@ -756,7 +761,8 @@ end
 
 handlers.quit = function(view)
   local win = api.nvim_get_current_win()
-  if view.split ~= "no" or #api.nvim_tabpage_list_wins(0) > 1 then
+  -- split="vertical"/"horizontal"/"floating" のように新規ウィンドウを作った場合のみウィンドウごと閉じる
+  if view.split ~= "no" then
     pcall(api.nvim_win_close, win, true)
     if view.prev_win and api.nvim_win_is_valid(view.prev_win) then
       pcall(api.nvim_set_current_win, view.prev_win)
@@ -764,6 +770,8 @@ handlers.quit = function(view)
     return
   end
 
+  -- split="no" で既存パネル内に開いていた場合はパネルを維持し、元のバッファ＆ウィンドウ設定を復元
+  view_mod.restore_win_opts(win, view.prev_win_opts)
   if view.prev_buf and api.nvim_buf_is_valid(view.prev_buf) and view.prev_buf ~= view.bufnr then
     api.nvim_win_set_buf(win, view.prev_buf)
     return

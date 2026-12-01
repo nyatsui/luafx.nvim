@@ -298,4 +298,45 @@ T.describe("luafx.actions & view", function()
       error(err)
     end
   end)
+
+  T.it("quit in split='no' restores previous buffer & window options without closing the panel", function()
+    local root = make_fixture()
+    luafx.setup({})
+
+    -- Open two editor panels side-by-side
+    vim.cmd("only")
+    vim.cmd("edit " .. vim.fn.fnameescape(fs.join(root, "one.txt")))
+    local left_buf = vim.api.nvim_get_current_buf()
+    vim.cmd("vsplit " .. vim.fn.fnameescape(fs.join(root, "two.txt")))
+    local right_win = vim.api.nvim_get_current_win()
+    local right_buf = vim.api.nvim_get_current_buf()
+    vim.wo[right_win].number = true
+    A.equals(2, #vim.api.nvim_tabpage_list_wins(0))
+
+    -- Launch full luafx (split = "no") in the right panel
+    local v = luafx.open({ path = root, split = "no", buffer_name = "panel_quit_test", resume = false })
+    A.equals(2, #vim.api.nvim_tabpage_list_wins(0))
+    A.equals(v.bufnr, vim.api.nvim_get_current_buf())
+
+    -- Quit should keep both panels open and restore right_buf + number option
+    luafx.action("quit")
+    A.equals(2, #vim.api.nvim_tabpage_list_wins(0), "Both panels must remain open")
+    A.equals(right_win, vim.api.nvim_get_current_win())
+    A.equals(right_buf, vim.api.nvim_get_current_buf())
+    A.is_true(vim.wo[right_win].number, "Original window options should be restored")
+
+    -- Sidebar (split = "vertical") quit SHOULD still close the sidebar window
+    local sb = luafx.open({ path = root, split = "vertical", buffer_name = "sidebar_quit_test", resume = false })
+    A.equals(3, #vim.api.nvim_tabpage_list_wins(0))
+    luafx.action("quit")
+    A.equals(2, #vim.api.nvim_tabpage_list_wins(0))
+    A.equals(right_buf, vim.api.nvim_get_current_buf())
+
+    vim.cmd("only")
+    vim.cmd("bwipeout! " .. sb.bufnr)
+    vim.cmd("bwipeout! " .. v.bufnr)
+    vim.cmd("bwipeout! " .. right_buf)
+    vim.cmd("bwipeout! " .. left_buf)
+    fs.remove_recursive(root)
+  end)
 end)
