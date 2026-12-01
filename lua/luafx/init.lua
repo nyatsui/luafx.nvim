@@ -1,6 +1,7 @@
 local config = require("luafx.config")
 local view_mod = require("luafx.view")
 local actions = require("luafx.actions")
+local jobs = require("luafx.jobs")
 
 local M = {}
 
@@ -48,5 +49,6 @@ end
 M.config = config
 M.actions = actions
 M.view = view_mod
+M.jobs = jobs
 
 return M

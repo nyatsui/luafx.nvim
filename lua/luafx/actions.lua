@@ -3,6 +3,7 @@ local fn = vim.fn
 
 local config = require("luafx.config")
 local fs = require("luafx.fs")
+local jobs = require("luafx.jobs")
 local view_mod = require("luafx.view")
 
 local M = {}
@@ -327,76 +328,129 @@ handlers.paste = function(view)
 
   local dest_dir = view.tree:get_target_dir(view:get_cursor_row())
   local mode = M.clipboard.mode
-  local last_dst = nil
-  local done_count = 0
 
+  -- Phase 1: 衝突確認 (Overwrite / Rename / Cancel / Skip) を実行前にすべて同期で確定する
+  ---@type LuafxPasteOp[]
+  local ops = {}
+  local planned_dsts = {}
   local cancelled = false
+
   for _, src in ipairs(M.clipboard.paths) do
     if cancelled then
       break
     end
-    local name = fs.basename(src)
-    local dst = fs.join(dest_dir, name)
+    local norm_src = fs.normalize(src)
+    if not fs.exists(norm_src) then
+      notify("Source no longer exists: " .. fs.basename(norm_src), vim.log.levels.WARN)
+    else
+      local name = fs.basename(norm_src)
+      local dst = fs.join(dest_dir, name)
+      local overwrite = false
 
-    -- 同名ファイルが既にある場合は defx 同様に 1 キーで Overwrite / Rename / Cancel (/ Skip) を選択
-    while dst and fs.exists(dst) do
-      local cur_name = fs.basename(dst)
-      local choice = M._getchar(
-        string.format("Exists (%s): (o)verwrite / (r)ename / (c)ancel / (s)kip: ", cur_name)
-      ):lower()
-      if choice == "o" then
-        if fs.normalize(src) == fs.normalize(dst) then
-          notify("Cannot overwrite same path: " .. cur_name, vim.log.levels.WARN)
-          dst = nil
-        else
-          fs.remove_recursive(dst)
-        end
-        break
-      elseif choice == "r" then
-        local new_name = vim.trim(M._input("Rename to: ", cur_name))
-        if new_name == "" then
+      while dst and (fs.exists(dst) or planned_dsts[fs.normalize(dst)]) do
+        local cur_name = fs.basename(dst)
+        local choice = M._getchar(
+          string.format("Exists (%s): (o)verwrite / (r)ename / (c)ancel / (s)kip: ", cur_name)
+        ):lower()
+        if choice == "o" then
+          if norm_src == fs.normalize(dst) then
+            notify("Cannot overwrite same path: " .. cur_name, vim.log.levels.WARN)
+            dst = nil
+          else
+            overwrite = true
+          end
+          break
+        elseif choice == "r" then
+          local new_name = vim.trim(M._input("Rename to: ", cur_name))
+          if new_name == "" then
+            dst = nil
+            break
+          end
+          dst = fs.join(dest_dir, new_name)
+          overwrite = false
+        elseif choice == "s" then
           dst = nil
           break
+        else
+          -- "c" または <Esc> / <C-c> 等でペースト全体をキャンセル
+          dst = nil
+          cancelled = true
+          break
         end
-        dst = fs.join(dest_dir, new_name)
-      elseif choice == "s" then
-        dst = nil
-        break
-      else
-        -- "c" または <Esc> / <C-c> 等でキャンセル
-        dst = nil
-        cancelled = true
-        break
       end
-    end
 
-    if dst then
-      local ok, err
-      if mode == "copy" then
-        ok, err = fs.copy_entry(src, dst)
-      else
-        ok, err = fs.move_entry(src, dst)
-      end
-      if ok then
-        done_count = done_count + 1
-        last_dst = dst
-      else
-        notify(err or ("Failed to " .. mode .. ": " .. src), vim.log.levels.ERROR)
+      if dst then
+        local norm_dst = fs.normalize(dst)
+        if fs.is_dir(norm_src) and fs.is_subpath(norm_src, norm_dst) then
+          notify("Cannot " .. mode .. " directory into itself: " .. name, vim.log.levels.ERROR)
+        else
+          planned_dsts[norm_dst] = true
+          ops[#ops + 1] = { src = norm_src, dst = norm_dst, overwrite = overwrite }
+        end
       end
     end
   end
 
-  if mode == "move" and done_count > 0 then
+  if cancelled or #ops == 0 then
+    return
+  end
+
+  if mode == "move" then
     M.clipboard = { mode = nil, paths = {} }
   end
 
-  view_mod.refresh_all()
-  if last_dst then
-    view:render(last_dst)
+  -- Phase 2: 同期実行 (async_paste = false) または libuv 非同期直列キュー実行 (既定)
+  if config.values.async_paste == false then
+    local last_dst = nil
+    local done_count = 0
+    for _, op in ipairs(ops) do
+      if op.overwrite then
+        fs.remove_recursive(op.dst)
+      end
+      local ok, err
+      if mode == "copy" then
+        ok, err = fs.copy_entry(op.src, op.dst)
+      else
+        ok, err = fs.move_entry(op.src, op.dst)
+      end
+      if ok then
+        done_count = done_count + 1
+        last_dst = op.dst
+      else
+        notify(err or ("Failed to " .. mode .. ": " .. op.src), vim.log.levels.ERROR)
+      end
+    end
+
+    view_mod.refresh_all()
+    if last_dst then
+      view:render(last_dst)
+    end
+    if done_count > 0 then
+      notify(string.format("%s %d item(s)", mode == "copy" and "Copied" or "Moved", done_count))
+    end
+    return
   end
-  if done_count > 0 then
-    notify(string.format("%s %d item(s)", mode == "copy" and "Copied" or "Moved", done_count))
-  end
+
+  jobs.enqueue({
+    mode = mode,
+    ops = ops,
+    on_progress = function()
+      view_mod.render_all()
+    end,
+    on_done = function(res)
+      for _, err in ipairs(res.errors) do
+        notify(err, vim.log.levels.ERROR)
+      end
+      view_mod.refresh_all()
+      if res.last_dst and api.nvim_buf_is_valid(view.bufnr) and view.tree:find_row(res.last_dst) then
+        view:render(res.last_dst)
+      end
+      if res.done_count > 0 then
+        notify(string.format("%s %d item(s)", mode == "copy" and "Copied" or "Moved", res.done_count))
+      end
+    end,
+  })
+  view_mod.render_all()
 end
 
 handlers.new_directory = function(view)

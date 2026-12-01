@@ -3,6 +3,7 @@ local fn = vim.fn
 
 local config = require("luafx.config")
 local fs = require("luafx.fs")
+local jobs = require("luafx.jobs")
 local Tree = require("luafx.tree")
 
 local M = {}
@@ -69,6 +70,15 @@ function M.refresh_all()
     local keep_path = cur_item and cur_item.path or nil
     view:clear_dir_size_cache()
     view.tree:refresh()
+    view:render(keep_path)
+  end
+end
+
+--- Re-render all open views without rescanning disk (e.g. for async job progress badges).
+function M.render_all()
+  for _, view in ipairs(M.list_views()) do
+    local cur_item = view:get_current_item()
+    local keep_path = cur_item and cur_item.path or nil
     view:render(keep_path)
   end
 end
@@ -439,10 +449,18 @@ function View:render(preserve_path)
       end
     end
 
-    -- ルート行の末尾に現在の並び順インジケータを表示（デフォルト filename 昇順以外のとき）
-    if item.is_root and (self.tree.sort ~= "filename" or self.tree.sort_order ~= "asc") then
-      local arrow = self.tree.sort_order == "desc" and "↓" or "↑"
-      push(string.format("  [%s %s]", self.tree.sort, arrow), "LuafxSortBadge")
+    -- ルート行の末尾に現在の並び順インジケータ・非同期ジョブ進捗を表示
+    if item.is_root then
+      if self.tree.sort ~= "filename" or self.tree.sort_order ~= "asc" then
+        local arrow = self.tree.sort_order == "desc" and "↓" or "↑"
+        push(string.format("  [%s %s]", self.tree.sort, arrow), "LuafxSortBadge")
+      end
+      local jst = jobs.status()
+      if jst then
+        local verb = jst.mode == "copy" and "copying" or "moving"
+        local suffix = jst.queued > 0 and string.format(" +%d", jst.queued) or ""
+        push(string.format("  [%s %d/%d%s]", verb, jst.done, jst.total, suffix), "LuafxJobBadge")
+      end
     end
 
     lines[idx] = table.concat(parts)

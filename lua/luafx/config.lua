@@ -29,6 +29,7 @@ M.defaults = {
   show_ignored_files = false,
   show_symlink_target = false,
   dir_size = "async", -- "async" (size列表示時に非同期計算) | "off"
+  async_paste = true, -- true: バックグラウンド非同期コピー/移動 (false: 同期)
   ignored_patterns = { "^%." },
   sort = "filename", -- "filename" | "type" | "size" | "time"
   sort_order = "asc", -- "asc" | "desc"
@@ -93,6 +94,7 @@ function M.setup_highlights()
   hl(0, "LuafxSize", { link = "Number", default = true })
   hl(0, "LuafxTime", { link = "Comment", default = true })
   hl(0, "LuafxSortBadge", { link = "Special", default = true })
+  hl(0, "LuafxJobBadge", { link = "WarningMsg", default = true })
   hl(0, "LuafxCursorLine", { link = "CursorLine", default = true })
 end
 

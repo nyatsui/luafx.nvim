@@ -114,6 +114,7 @@ T.describe("luafx.actions & view", function()
     -- Open second pane inside sub/ and paste
     local pane2 = luafx.open({ path = fs.join(root, "sub"), split = "vertical", buffer_name = "pane2", resume = false })
     luafx.action("paste")
+    A.is_true(luafx.jobs.wait(5000), "Expected async copy to complete")
     A.is_true(fs.exists(fs.join(root, "sub", "one.txt")))
     A.is_true(fs.exists(fs.join(root, "sub", "two.txt")))
 
@@ -176,6 +177,7 @@ T.describe("luafx.actions & view", function()
         luafx.action("paste")
       end)
     end)
+    A.is_true(luafx.jobs.wait(5000), "Expected async rename-copy to complete")
     A.is_true(fs.exists(fs.join(root, "sub", "one_copy.txt")))
     A.is_true(fs.exists(fs.join(root, "sub", "one.txt")))
 
@@ -190,6 +192,7 @@ T.describe("luafx.actions & view", function()
     with_chars({ "o" }, function()
       luafx.action("paste")
     end)
+    A.is_true(luafx.jobs.wait(5000), "Expected async overwrite-copy to complete")
     local fd_chk = assert(vim.uv.fs_open(fs.join(root, "sub", "one.txt"), "r", 438))
     local st_chk = assert(vim.uv.fs_fstat(fd_chk))
     local content = vim.uv.fs_read(fd_chk, st_chk.size, 0)
@@ -253,6 +256,7 @@ T.describe("luafx.actions & view", function()
     vim.api.nvim_set_current_win(vim.fn.bufwinid(pane1.bufnr))
     pane1:set_cursor_row(3)
     luafx.action("paste")
+    A.is_true(luafx.jobs.wait(5000), "Expected async move to complete")
     A.is_false(fs.exists(fs.join(root, "sub", "child.lua")))
     A.is_true(fs.exists(fs.join(root, "child.lua")))
 
@@ -337,6 +341,87 @@ T.describe("luafx.actions & view", function()
     vim.cmd("bwipeout! " .. v.bufnr)
     vim.cmd("bwipeout! " .. right_buf)
     vim.cmd("bwipeout! " .. left_buf)
+    fs.remove_recursive(root)
+  end)
+
+  T.it("supports async recursive copy, serial queue, cancel-safe conflicts, and sync fallback", function()
+    local root = make_fixture()
+    local src_dir = fs.join(root, "src_tree")
+    local dst_dir = fs.join(root, "dst_tree")
+    fs.mkdir(fs.join(src_dir, "deep"))
+    fs.mkdir(dst_dir)
+
+    local function write_text(path, text)
+      local fd = assert(vim.uv.fs_open(path, "w", 420))
+      vim.uv.fs_write(fd, text)
+      vim.uv.fs_close(fd)
+    end
+    local function read_text(path)
+      local fd = assert(vim.uv.fs_open(path, "r", 438))
+      local st = assert(vim.uv.fs_fstat(fd))
+      local data = vim.uv.fs_read(fd, st.size, 0)
+      vim.uv.fs_close(fd)
+      return data
+    end
+
+    write_text(fs.join(src_dir, "a.txt"), "ALPHA")
+    write_text(fs.join(src_dir, "deep", "b.txt"), "BETA")
+
+    luafx.setup({ async_paste = true })
+    local pane1 = luafx.open({ path = root, buffer_name = "async_p1", resume = false })
+    local pane2 = luafx.open({ path = dst_dir, split = "vertical", buffer_name = "async_p2", resume = false })
+
+    -- 1) Recursive directory async copy + root progress badge + auto-refresh
+    vim.api.nvim_set_current_win(vim.fn.bufwinid(pane1.bufnr))
+    pane1:set_cursor_row(pane1.tree:find_row(src_dir))
+    luafx.action("copy")
+
+    vim.api.nvim_set_current_win(vim.fn.bufwinid(pane2.bufnr))
+    luafx.action("paste")
+    A.is_true(luafx.jobs.is_busy(), "Job should be active immediately after async paste")
+    local badge_line = vim.api.nvim_buf_get_lines(pane2.bufnr, 0, 1, false)[1]
+    A.contains(badge_line, "[copying ")
+
+    -- 2) Serial queueing: enqueue a second paste while first is running
+    actions.clipboard = { mode = "copy", paths = { fs.join(root, "one.txt") } }
+    luafx.action("paste")
+    A.is_true(luafx.jobs.wait(5000), "Expected both queued async jobs to complete")
+    A.is_false(luafx.jobs.is_busy())
+    A.equals("ALPHA", read_text(fs.join(dst_dir, "src_tree", "a.txt")))
+    A.equals("BETA", read_text(fs.join(dst_dir, "src_tree", "deep", "b.txt")))
+    A.is_true(fs.exists(fs.join(dst_dir, "one.txt")))
+    A.is_truthy(pane2.tree:find_row(fs.join(dst_dir, "src_tree")), "View should auto-refresh after async copy")
+    local done_line = vim.api.nvim_buf_get_lines(pane2.bufnr, 0, 1, false)[1]
+    A.is_nil(done_line:find("[copying ", 1, true), "Progress badge should clear after completion")
+
+    -- 3) Cancel-safe conflict batch: answer 'o' for first file, then 'c' for second -> first file stays untouched!
+    write_text(fs.join(root, "one.txt"), "NEW_ONE")
+    write_text(fs.join(dst_dir, "one.txt"), "KEEP_OLD_ONE")
+    write_text(fs.join(dst_dir, "two.txt"), "KEEP_OLD_TWO")
+    actions.clipboard = { mode = "copy", paths = { fs.join(root, "one.txt"), fs.join(root, "two.txt") } }
+    with_chars({ "o", "c" }, function()
+      luafx.action("paste")
+    end)
+    A.is_false(luafx.jobs.is_busy(), "Cancelled paste should not enqueue any job")
+    A.equals("KEEP_OLD_ONE", read_text(fs.join(dst_dir, "one.txt")))
+    A.equals("KEEP_OLD_TWO", read_text(fs.join(dst_dir, "two.txt")))
+
+    -- 4) Synchronous fallback when async_paste = false
+    luafx.setup({ async_paste = false })
+    actions.clipboard = { mode = "copy", paths = { fs.join(root, "two.txt") } }
+    with_chars({ "r" }, function()
+      with_inputs({ "sync_two.txt" }, function()
+        luafx.action("paste")
+      end)
+    end)
+    A.is_false(luafx.jobs.is_busy())
+    A.is_true(fs.exists(fs.join(dst_dir, "sync_two.txt")))
+
+    -- Restore default config
+    luafx.setup({ async_paste = true })
+    vim.cmd("only")
+    vim.cmd("bwipeout! " .. pane2.bufnr)
+    vim.cmd("bwipeout! " .. pane1.bufnr)
     fs.remove_recursive(root)
   end)
 end)

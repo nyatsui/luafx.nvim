@@ -11,7 +11,7 @@ A fast, zero-dependency, pure-Lua two-pane & tree file explorer for Neovim 0.11+
 - **Full-window, sidebar, and 2-pane workflows**:
   - Tab-scoped `resume` buffers (`full`, `vertical`, `horizontal`, `floating`)
   - Mark selection (`<Space>` + move, visual range, `*` select all)
-  - Copy / Move / Paste across panes with single-key conflict prompt (`(o)verwrite / (r)ename / (c)ancel / (s)kip`)
+  - Non-blocking asynchronous Copy / Move / Paste across panes via `vim.uv` serial job queue, with live header progress badge, `VimLeavePre` guard, and single-key conflict prompt (`(o)verwrite / (r)ename / (c)ancel / (s)kip`)
   - Single-key `y/N` confirmation for trash / delete
   - Recursive tree expand/collapse, directory navigation with cursor history
   - Toggleable columns (`mark:indent:icon:filename` ↔ `type:size:time`) with non-blocking asynchronous directory size calculation
