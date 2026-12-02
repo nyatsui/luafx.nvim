@@ -502,13 +502,14 @@ end
 ---@param opts table
 local function apply_window_options(view, opts)
   local win = api.nvim_get_current_win()
-  vim.wo[win].cursorline = true
-  vim.wo[win].wrap = false
-  vim.wo[win].number = false
-  vim.wo[win].relativenumber = false
-  vim.wo[win].signcolumn = "no"
-  vim.wo[win].foldcolumn = "0"
-  vim.wo[win].spell = false
+  local wo = vim.wo[win][0]
+  wo.cursorline = true
+  wo.wrap = false
+  wo.number = false
+  wo.relativenumber = false
+  wo.signcolumn = "no"
+  wo.foldcolumn = "0"
+  wo.spell = false
   if view.split == "vertical" and opts.winwidth and opts.winwidth > 0 then
     pcall(api.nvim_win_set_width, win, opts.winwidth)
   elseif view.split == "horizontal" and opts.winheight and opts.winheight > 0 then
@@ -547,7 +548,7 @@ function M.restore_win_opts(win, saved)
   for _, opt in ipairs(SAVED_WIN_OPTS) do
     if saved[opt] ~= nil then
       pcall(function()
-        vim.wo[win][opt] = saved[opt]
+        vim.wo[win][0][opt] = saved[opt]
       end)
     end
   end
