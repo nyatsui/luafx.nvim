@@ -571,7 +571,9 @@ local function open_window_for_view(view, opts)
   if not views_by_buf[cur_buf] then
     view.prev_win = cur_win
     view.prev_buf = cur_buf
-    view.prev_win_opts = capture_win_opts(cur_win)
+    if vim.bo[cur_buf].buftype == "" then
+      view.prev_win_opts = capture_win_opts(cur_win)
+    end
   end
 
   local split = opts.split or view.split or "no"
