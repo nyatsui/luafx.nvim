@@ -563,20 +563,47 @@ handlers.remove_trash = function(view)
   if not M._confirm(string.format("Move %s to trash? [y/N]: ", label)) then
     return
   end
-  local removed = 0
-  for _, item in ipairs(targets) do
-    local ok, err = fs.move_to_trash(item.path, { trash_command = config.values.trash_command })
-    if ok then
-      removed = removed + 1
-    else
-      notify(err or ("Failed to trash: " .. item.name), vim.log.levels.ERROR)
-    end
-  end
   view.tree:clear_selection()
-  view_mod.refresh_all()
-  if removed > 0 then
-    notify(string.format("Trashed %d item(s)", removed))
+
+  if config.values.async_paste == false then
+    local removed = 0
+    for _, item in ipairs(targets) do
+      local ok, err = fs.move_to_trash(item.path, { trash_command = config.values.trash_command })
+      if ok then
+        removed = removed + 1
+      else
+        notify(err or ("Failed to trash: " .. item.name), vim.log.levels.ERROR)
+      end
+    end
+    view_mod.refresh_all()
+    if removed > 0 then
+      notify(string.format("Trashed %d item(s)", removed))
+    end
+    return
   end
+
+  local ops = {}
+  for _, item in ipairs(targets) do
+    ops[#ops + 1] = { src = item.path, dst = "", overwrite = false }
+  end
+  jobs.enqueue({
+    mode = "trash",
+    ops = ops,
+    trash_command = config.values.trash_command,
+    on_progress = function()
+      view_mod.render_all()
+    end,
+    on_done = function(res)
+      for _, err in ipairs(res.errors) do
+        notify(err, vim.log.levels.ERROR)
+      end
+      view_mod.refresh_all()
+      if res.done_count > 0 then
+        notify(string.format("Trashed %d item(s)", res.done_count))
+      end
+    end,
+  })
+  view_mod.render_all()
 end
 
 handlers.remove = function(view)
@@ -588,20 +615,46 @@ handlers.remove = function(view)
   if not M._confirm(string.format("Permanently delete %s? [y/N]: ", label)) then
     return
   end
-  local removed = 0
-  for _, item in ipairs(targets) do
-    local ok, err = fs.remove_recursive(item.path)
-    if ok then
-      removed = removed + 1
-    else
-      notify(err or ("Failed to delete: " .. item.name), vim.log.levels.ERROR)
-    end
-  end
   view.tree:clear_selection()
-  view_mod.refresh_all()
-  if removed > 0 then
-    notify(string.format("Deleted %d item(s)", removed))
+
+  if config.values.async_paste == false then
+    local removed = 0
+    for _, item in ipairs(targets) do
+      local ok, err = fs.remove_recursive(item.path)
+      if ok then
+        removed = removed + 1
+      else
+        notify(err or ("Failed to delete: " .. item.name), vim.log.levels.ERROR)
+      end
+    end
+    view_mod.refresh_all()
+    if removed > 0 then
+      notify(string.format("Deleted %d item(s)", removed))
+    end
+    return
   end
+
+  local ops = {}
+  for _, item in ipairs(targets) do
+    ops[#ops + 1] = { src = item.path, dst = "", overwrite = false }
+  end
+  jobs.enqueue({
+    mode = "delete",
+    ops = ops,
+    on_progress = function()
+      view_mod.render_all()
+    end,
+    on_done = function(res)
+      for _, err in ipairs(res.errors) do
+        notify(err, vim.log.levels.ERROR)
+      end
+      view_mod.refresh_all()
+      if res.done_count > 0 then
+        notify(string.format("Deleted %d item(s)", res.done_count))
+      end
+    end,
+  })
+  view_mod.render_all()
 end
 
 handlers.execute_system = function(view)

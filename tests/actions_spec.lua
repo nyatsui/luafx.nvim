@@ -159,6 +159,7 @@ T.describe("luafx.actions & view", function()
     with_chars({ "y" }, function()
       luafx.action("remove_trash")
     end)
+    A.is_true(luafx.jobs.wait(5000), "Expected async trash to complete")
     A.is_false(fs.exists(fs.join(root, "sub", "renamed.txt")))
     A.is_true(fs.exists(fs.join(trash_bin, "renamed.txt")))
 
@@ -422,6 +423,77 @@ T.describe("luafx.actions & view", function()
     vim.cmd("only")
     vim.cmd("bwipeout! " .. pane2.bufnr)
     vim.cmd("bwipeout! " .. pane1.bufnr)
+    fs.remove_recursive(root)
+  end)
+
+  T.it("runs remove_trash and remove asynchronously without blocking the UI", function()
+    local root = make_fixture()
+    local trash_bin = fs.join(root, ".test_trash")
+    fs.mkdir(trash_bin)
+    local deep_dir = fs.join(root, "to_delete")
+    fs.mkdir(fs.join(deep_dir, "nested"))
+    fs.touch(fs.join(deep_dir, "nested", "leaf.txt"))
+    fs.touch(fs.join(root, "trash_a.txt"))
+    fs.touch(fs.join(root, "trash_b.txt"))
+
+    luafx.setup({
+      async_paste = true,
+      trash_command = function(p)
+        return fs.move_entry(p, fs.unique_path(trash_bin, fs.basename(p)))
+      end,
+    })
+
+    local view = luafx.open({ path = root, buffer_name = "async_del", resume = false })
+
+    -- 1) Multi-select async remove_trash shows [trashing ...] badge and runs via jobs queue
+    view:set_cursor_row(view.tree:find_row(fs.join(root, "trash_a.txt")))
+    luafx.action("toggle_select", { move = 0 })
+    view:set_cursor_row(view.tree:find_row(fs.join(root, "trash_b.txt")))
+    luafx.action("toggle_select", { move = 0 })
+    with_chars({ "y" }, function()
+      luafx.action("remove_trash")
+    end)
+    A.is_true(luafx.jobs.is_busy(), "Trash job should be active immediately without blocking")
+    local trash_badge = vim.api.nvim_buf_get_lines(view.bufnr, 0, 1, false)[1]
+    A.contains(trash_badge, "[trashing ")
+    A.is_true(luafx.jobs.wait(5000), "Expected async trash job to complete")
+    A.is_false(fs.exists(fs.join(root, "trash_a.txt")))
+    A.is_false(fs.exists(fs.join(root, "trash_b.txt")))
+    A.is_true(fs.exists(fs.join(trash_bin, "trash_a.txt")))
+    A.is_true(fs.exists(fs.join(trash_bin, "trash_b.txt")))
+    A.is_nil(view.tree:find_row(fs.join(root, "trash_a.txt")), "View should auto-refresh after async trash")
+
+    -- 2) Async permanent recursive delete (`remove`) shows [deleting ...] badge and removes nested dir
+    view:set_cursor_row(view.tree:find_row(deep_dir))
+    with_chars({ "y" }, function()
+      luafx.action("remove")
+    end)
+    A.is_true(luafx.jobs.is_busy(), "Delete job should be active immediately without blocking")
+    local del_badge = vim.api.nvim_buf_get_lines(view.bufnr, 0, 1, false)[1]
+    A.contains(del_badge, "[deleting ")
+    A.is_true(luafx.jobs.wait(5000), "Expected async delete job to complete")
+    A.is_false(fs.exists(deep_dir))
+    A.is_nil(view.tree:find_row(deep_dir), "View should auto-refresh after async delete")
+
+    -- 3) Synchronous fallback when async_paste = false
+    luafx.setup({
+      async_paste = false,
+      trash_command = function(p)
+        return fs.move_entry(p, fs.unique_path(trash_bin, fs.basename(p)))
+      end,
+    })
+    fs.touch(fs.join(root, "sync_del.txt"))
+    luafx.action("redraw")
+    view:set_cursor_row(view.tree:find_row(fs.join(root, "sync_del.txt")))
+    with_chars({ "y" }, function()
+      luafx.action("remove_trash")
+    end)
+    A.is_false(luafx.jobs.is_busy())
+    A.is_false(fs.exists(fs.join(root, "sync_del.txt")))
+    A.is_true(fs.exists(fs.join(trash_bin, "sync_del.txt")))
+
+    luafx.setup({ async_paste = true, trash_command = nil })
+    vim.cmd("bwipeout! " .. view.bufnr)
     fs.remove_recursive(root)
   end)
 end)

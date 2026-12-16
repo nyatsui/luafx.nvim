@@ -26,8 +26,9 @@ end
 ---@field overwrite boolean
 
 ---@class LuafxJob
----@field mode "copy"|"move"
+---@field mode "copy"|"move"|"trash"|"delete"
 ---@field ops LuafxPasteOp[]
+---@field trash_command? string[]|fun(path: string): boolean, string?
 ---@field on_progress? fun(status: table)
 ---@field on_done? fun(result: { done_count: integer, errors: string[], last_dst: string? })
 
@@ -343,24 +344,61 @@ local function run_job(job)
 
   emit_progress(true)
 
+  local function finish_job()
+    local result = {
+      done_count = state.done_count,
+      errors = state.errors,
+      last_dst = state.last_dst,
+    }
+    current = nil
+    if job.on_done then
+      pcall(job.on_done, result)
+    end
+    pump()
+  end
+
+  if job.mode == "trash" then
+    local paths = {}
+    for _, op in ipairs(job.ops) do
+      paths[#paths + 1] = op.src
+    end
+    fs.move_to_trash_batch_async(paths, {
+      trash_command = job.trash_command,
+      move_async = function(src, dst, mcb)
+        move_entry_async(src, dst, function() end, mcb)
+      end,
+      on_item_done = function(delta)
+        on_unit(delta, 0)
+      end,
+    }, function(done_count, errs)
+      state.done_count = done_count
+      state.errors = errs or {}
+      finish_job()
+    end)
+    return
+  end
+
   local idx = 0
   local function next_op()
     idx = idx + 1
     if idx > #job.ops then
-      local result = {
-        done_count = state.done_count,
-        errors = state.errors,
-        last_dst = state.last_dst,
-      }
-      current = nil
-      if job.on_done then
-        pcall(job.on_done, result)
-      end
-      pump()
-      return
+      return finish_job()
     end
 
     local op = job.ops[idx]
+    if job.mode == "delete" then
+      remove_recursive_async(op.src, function(ok, err)
+        if ok then
+          state.done_count = state.done_count + 1
+        else
+          state.errors[#state.errors + 1] = err or ("Failed to delete: " .. op.src)
+        end
+        on_unit(1, 0)
+        next_op()
+      end)
+      return
+    end
+
     local function do_transfer()
       local fn_transfer = job.mode == "copy" and copy_entry_async or move_entry_async
       fn_transfer(op.src, op.dst, on_unit, function(ok, err)
@@ -411,7 +449,7 @@ function M.is_busy()
   return current ~= nil or #queue > 0
 end
 
----@return { mode: "copy"|"move", done: integer, total: integer, queued: integer }?
+---@return { mode: "copy"|"move"|"trash"|"delete", done: integer, total: integer, queued: integer }?
 function M.status()
   if not current then
     return nil

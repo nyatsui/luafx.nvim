@@ -470,6 +470,26 @@ local function run_sync(cmd)
   return false, msg ~= "" and msg or ("Command exited with code " .. tostring(res.code))
 end
 
+---@param cmd string[]
+---@param cb fun(ok: boolean, err?: string)
+local function run_async(cmd, cb)
+  local ok_start, err_start = pcall(vim.system, cmd, { text = true }, function(res)
+    vim.schedule(function()
+      if res.code == 0 then
+        cb(true, nil)
+      else
+        local msg = vim.trim((res.stderr or "") .. " " .. (res.stdout or ""))
+        cb(false, msg ~= "" and msg or ("Command exited with code " .. tostring(res.code)))
+      end
+    end)
+  end)
+  if not ok_start then
+    vim.schedule(function()
+      cb(false, tostring(err_start))
+    end)
+  end
+end
+
 ---@param path string
 ---@param opts? { trash_command?: string[]|fun(path: string): boolean, string? }
 ---@return boolean, string?
@@ -490,14 +510,11 @@ function M.move_to_trash(path, opts)
 
   if M.is_macos() then
     if fn.executable("trash") == 1 then
-      local ok, err = run_sync({ "trash", norm })
+      local ok = run_sync({ "trash", norm })
       if ok then
         return true, nil
       end
-      -- フォールバックへ
-      local _ = err
-    end
-    if fn.executable("osascript") == 1 then
+    elseif fn.executable("osascript") == 1 then
       local escaped = norm:gsub("\\", "\\\\"):gsub('"', '\\"')
       local script = string.format('tell application "Finder" to move POSIX file "%s" to trash', escaped)
       local ok = run_sync({ "osascript", "-e", script })
@@ -505,7 +522,7 @@ function M.move_to_trash(path, opts)
         return true, nil
       end
     end
-    -- ヘッドレス / Finder 不在時のフォールバック: ~/.Trash へ重複回避移動
+    -- ヘッドレス / ネットワークボリューム等で trash が使えない場合のフォールバック: ~/.Trash へ重複回避移動
     local trash_dir = M.normalize("~/.Trash")
     if M.is_dir(trash_dir) then
       local dst = M.unique_path(trash_dir, M.basename(norm))
@@ -570,6 +587,243 @@ function M.move_to_trash(path, opts)
     end
     return true, nil
   end
+end
+
+--- Move one path to trash asynchronously without blocking Neovim's UI loop.
+---@param path string
+---@param opts? { trash_command?: string[]|fun(path: string): boolean, string?, move_async?: fun(src: string, dst: string, cb: fun(ok: boolean, err?: string)) }
+---@param cb fun(ok: boolean, err?: string)
+function M.move_to_trash_async(path, opts, cb)
+  opts = opts or {}
+  local norm = M.normalize(path)
+  if not M.exists(norm) then
+    vim.schedule(function()
+      cb(false, "Path does not exist: " .. norm)
+    end)
+    return
+  end
+
+  local function move_fallback(src, dst, mcb)
+    if type(opts.move_async) == "function" then
+      opts.move_async(src, dst, mcb)
+    else
+      vim.schedule(function()
+        mcb(M.move_entry(src, dst))
+      end)
+    end
+  end
+
+  if type(opts.trash_command) == "function" then
+    vim.schedule(function()
+      local ok, err = opts.trash_command(norm)
+      cb(ok, err)
+    end)
+    return
+  elseif type(opts.trash_command) == "table" and #opts.trash_command > 0 then
+    local cmd = vim.deepcopy(opts.trash_command)
+    cmd[#cmd + 1] = norm
+    run_async(cmd, cb)
+    return
+  end
+
+  if M.is_macos() then
+    local function fallback_home_trash(prev_err)
+      local trash_dir = M.normalize("~/.Trash")
+      if M.is_dir(trash_dir) then
+        local dst = M.unique_path(trash_dir, M.basename(norm))
+        move_fallback(norm, dst, cb)
+      else
+        cb(false, prev_err or "No macOS trash backend available")
+      end
+    end
+    if fn.executable("trash") == 1 then
+      run_async({ "trash", norm }, function(ok, err)
+        if ok then
+          cb(true, nil)
+        else
+          fallback_home_trash(err)
+        end
+      end)
+      return
+    elseif fn.executable("osascript") == 1 then
+      local escaped = norm:gsub("\\", "\\\\"):gsub('"', '\\"')
+      local script = string.format('tell application "Finder" to move POSIX file "%s" to trash', escaped)
+      run_async({ "osascript", "-e", script }, function(ok, err)
+        if ok then
+          cb(true, nil)
+        else
+          fallback_home_trash(err)
+        end
+      end)
+      return
+    end
+    fallback_home_trash(nil)
+  elseif M.is_windows() then
+    local escaped = norm:gsub("/", "\\"):gsub("'", "''")
+    local ps_cmd
+    if M.is_dir(norm) then
+      ps_cmd = string.format(
+        "Add-Type -AssemblyName Microsoft.VisualBasic; "
+          .. "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('%s','OnlyErrorDialogs','SendToRecycleBin')",
+        escaped
+      )
+    else
+      ps_cmd = string.format(
+        "Add-Type -AssemblyName Microsoft.VisualBasic; "
+          .. "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('%s','OnlyErrorDialogs','SendToRecycleBin')",
+        escaped
+      )
+    end
+    local ps = fn.executable("pwsh") == 1 and "pwsh" or "powershell"
+    run_async({ ps, "-NoProfile", "-NonInteractive", "-Command", ps_cmd }, cb)
+  else
+    -- Linux / BSD
+    if fn.executable("gio") == 1 then
+      run_async({ "gio", "trash", norm }, cb)
+      return
+    elseif fn.executable("trash-put") == 1 then
+      run_async({ "trash-put", norm }, cb)
+      return
+    end
+    local xdg_data = vim.env.XDG_DATA_HOME
+    if not xdg_data or xdg_data == "" then
+      xdg_data = M.normalize("~/.local/share")
+    end
+    local trash_files = M.join(xdg_data, "Trash", "files")
+    local trash_info = M.join(xdg_data, "Trash", "info")
+    local ok1, err1 = M.mkdir(trash_files)
+    if not ok1 then
+      vim.schedule(function()
+        cb(false, err1)
+      end)
+      return
+    end
+    local ok2, err2 = M.mkdir(trash_info)
+    if not ok2 then
+      vim.schedule(function()
+        cb(false, err2)
+      end)
+      return
+    end
+    local dst = M.unique_path(trash_files, M.basename(norm))
+    move_fallback(norm, dst, function(mok, merr)
+      if not mok then
+        return cb(false, merr)
+      end
+      local info_path = M.join(trash_info, M.basename(dst) .. ".trashinfo")
+      local encoded = norm:gsub("([^%w%-_%.~/])", function(c)
+        return string.format("%%%02X", string.byte(c))
+      end)
+      local info_content = string.format("[Trash Info]\nPath=%s\nDeletionDate=%s\n", encoded, os.date("%Y-%m-%dT%H:%M:%S"))
+      local fd = uv.fs_open(info_path, "w", 420)
+      if fd then
+        uv.fs_write(fd, info_content)
+        uv.fs_close(fd)
+      end
+      cb(true, nil)
+    end)
+  end
+end
+
+--- Move multiple paths to trash asynchronously, batching into a single native
+--- trash subprocess when supported (macOS `trash`, Linux `gio trash` / `trash-put`).
+---@param paths string[]
+---@param opts? { trash_command?: string[]|fun(path: string): boolean, string?, move_async?: fun(src: string, dst: string, cb: fun(ok: boolean, err?: string)), on_item_done?: fun(delta: integer) }
+---@param cb fun(done_count: integer, errors: string[])
+function M.move_to_trash_batch_async(paths, opts, cb)
+  opts = opts or {}
+  local norm_paths = {}
+  local errors = {}
+  local done_count = 0
+  for _, p in ipairs(paths or {}) do
+    local n = M.normalize(p)
+    if M.exists(n) then
+      norm_paths[#norm_paths + 1] = n
+    else
+      errors[#errors + 1] = "Path does not exist: " .. n
+    end
+  end
+  if #norm_paths == 0 then
+    vim.schedule(function()
+      cb(0, errors)
+    end)
+    return
+  end
+
+  local function run_sequential(list)
+    local idx = 0
+    local function next_item()
+      idx = idx + 1
+      if idx > #list then
+        return cb(done_count, errors)
+      end
+      M.move_to_trash_async(list[idx], opts, function(ok, err)
+        if ok then
+          done_count = done_count + 1
+        else
+          errors[#errors + 1] = err or ("Failed to trash: " .. list[idx])
+        end
+        if opts.on_item_done then
+          opts.on_item_done(1)
+        end
+        next_item()
+      end)
+    end
+    next_item()
+  end
+
+  -- Fast batched path for standard CLI trash backends (1 subprocess instead of N)
+  local batch_prefix = nil
+  if not opts.trash_command then
+    if M.is_macos() and fn.executable("trash") == 1 then
+      batch_prefix = { "trash" }
+    elseif not M.is_macos() and not M.is_windows() then
+      if fn.executable("gio") == 1 then
+        batch_prefix = { "gio", "trash" }
+      elseif fn.executable("trash-put") == 1 then
+        batch_prefix = { "trash-put" }
+      end
+    end
+  end
+
+  if batch_prefix and #norm_paths > 1 then
+    local cmd = vim.deepcopy(batch_prefix)
+    for _, n in ipairs(norm_paths) do
+      cmd[#cmd + 1] = n
+    end
+    run_async(cmd, function(ok)
+      if ok then
+        done_count = done_count + #norm_paths
+        if opts.on_item_done then
+          opts.on_item_done(#norm_paths)
+        end
+        return cb(done_count, errors)
+      end
+      -- Partial or cross-volume failure: count already-trashed items and retry only remaining ones individually
+      local remaining = {}
+      local already = 0
+      for _, n in ipairs(norm_paths) do
+        if M.exists(n) then
+          remaining[#remaining + 1] = n
+        else
+          already = already + 1
+        end
+      end
+      if already > 0 then
+        done_count = done_count + already
+        if opts.on_item_done then
+          opts.on_item_done(already)
+        end
+      end
+      if #remaining == 0 then
+        return cb(done_count, errors)
+      end
+      run_sequential(remaining)
+    end)
+    return
+  end
+
+  run_sequential(norm_paths)
 end
 
 ---@param dir string

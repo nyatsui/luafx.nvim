@@ -457,7 +457,10 @@ function View:render(preserve_path)
       end
       local jst = jobs.status()
       if jst then
-        local verb = jst.mode == "copy" and "copying" or "moving"
+        local verb = jst.mode == "copy" and "copying"
+          or jst.mode == "move" and "moving"
+          or jst.mode == "trash" and "trashing"
+          or "deleting"
         local suffix = jst.queued > 0 and string.format(" +%d", jst.queued) or ""
         push(string.format("  [%s %d/%d%s]", verb, jst.done, jst.total, suffix), "LuafxJobBadge")
       end
