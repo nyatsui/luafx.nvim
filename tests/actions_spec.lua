@@ -496,4 +496,42 @@ T.describe("luafx.actions & view", function()
     vim.cmd("bwipeout! " .. view.bufnr)
     fs.remove_recursive(root)
   end)
+
+  T.it("clears multi-selection after yank_path and uses lazy fast_stat for default columns", function()
+    local root = make_fixture()
+    luafx.setup({
+      columns = { "mark", "indent", "icon", "filename" },
+      sort = "filename",
+    })
+    local view = luafx.open({ path = root, buffer_name = "yank_fast", resume = false })
+    A.is_true(view.tree.fast_stat, "Default filename-only view should use fast_stat")
+
+    -- Select two files and yank their basenames -> selection must clear after yank
+    local r1 = view.tree:find_row(fs.join(root, "one.txt"))
+    local r2 = view.tree:find_row(fs.join(root, "two.txt"))
+    view:set_cursor_row(r1)
+    luafx.action("toggle_select", { move = 0 })
+    view:set_cursor_row(r2)
+    luafx.action("toggle_select", { move = 0 })
+    A.is_truthy(next(view.tree.selected))
+
+    luafx.action("yank_path", ":t")
+    A.equals("one.txt\ntwo.txt", vim.fn.getreg('"'))
+    A.is_nil(next(view.tree.selected), "Selection should be cleared after yank_path")
+    local l1 = vim.api.nvim_buf_get_lines(view.bufnr, r1 - 1, r1, false)[1]
+    A.is_nil(l1:find("^%*"), "Selected mark should disappear after yank_path")
+
+    -- Toggling size/time columns disables fast_stat and refreshes real stats
+    luafx.action("toggle_columns", "mark:indent:icon:filename:type:size:time")
+    A.is_false(view.tree.fast_stat, "Showing size/time columns should load full stats")
+    local one_item = view.tree:get_item(view.tree:find_row(fs.join(root, "one.txt")))
+    A.is_true(one_item.stat_loaded)
+
+    -- Toggling back re-enables fast_stat
+    luafx.action("toggle_columns", "mark:indent:icon:filename:type:size:time")
+    A.is_true(view.tree.fast_stat)
+
+    vim.cmd("bwipeout! " .. view.bufnr)
+    fs.remove_recursive(root)
+  end)
 end)

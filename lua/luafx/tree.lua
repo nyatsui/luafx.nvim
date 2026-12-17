@@ -62,7 +62,7 @@ local function parse_sort_spec(by, order)
 end
 
 ---@param root string
----@param opts? { show_ignored?: boolean, ignored_patterns?: string[], sort?: string, sort_order?: "asc"|"desc", sort_dirs_first?: boolean }
+---@param opts? { show_ignored?: boolean, ignored_patterns?: string[], sort?: string, sort_order?: "asc"|"desc", sort_dirs_first?: boolean, fast_stat?: boolean }
 ---@return LuafxTree
 function Tree.new(root, opts)
   opts = opts or {}
@@ -74,6 +74,7 @@ function Tree.new(root, opts)
     sort = sort_by,
     sort_order = sort_order,
     sort_dirs_first = opts.sort_dirs_first ~= false,
+    fast_stat = opts.fast_stat == true,
     dir_sizes = opts.dir_sizes or {},
     expanded = {},
     selected = {},
@@ -88,6 +89,7 @@ end
 ---@param out LuafxNode[]
 ---@param valid_paths table<string, boolean>
 function Tree:_collect(dir, level, out, valid_paths)
+  local use_fast = (self.fast_stat == true) and (self.sort ~= "size") and (self.sort ~= "time")
   local entries = fs.scandir(dir, {
     show_ignored = self.show_ignored,
     ignored_patterns = self.ignored_patterns,
@@ -95,6 +97,7 @@ function Tree:_collect(dir, level, out, valid_paths)
     sort_order = self.sort_order,
     sort_dirs_first = self.sort_dirs_first,
     dir_sizes = self.dir_sizes,
+    fast = use_fast,
   })
   for _, entry in ipairs(entries) do
     local is_opened = entry.is_dir and (self.expanded[entry.path] == true)
@@ -112,6 +115,7 @@ function Tree:_collect(dir, level, out, valid_paths)
       size = entry.size,
       mtime = entry.mtime,
       file_type = entry.file_type,
+      stat_loaded = entry.stat_loaded ~= false,
       level = level,
       opened = is_opened,
       selected = self.selected[entry.path] == true,
@@ -123,7 +127,8 @@ function Tree:_collect(dir, level, out, valid_paths)
 end
 
 function Tree:refresh()
-  local root_stat = vim.uv.fs_stat(self.root)
+  local use_fast = (self.fast_stat == true) and (self.sort ~= "size") and (self.sort ~= "time")
+  local root_stat = (not use_fast) and vim.uv.fs_stat(self.root) or nil
   local items = {
     {
       name = self.root,

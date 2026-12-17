@@ -200,6 +200,11 @@ handlers.open = function(view, arg)
     return
   end
 
+  if cur.is_symlink and cur.stat_loaded == false then
+    cur.is_dir = fs.is_dir(cur.path)
+    cur.stat_loaded = true
+  end
+
   if cur.is_dir and (not arg or arg == "" or arg == "edit") then
     do_cd(view, cur.path)
     return
@@ -222,6 +227,10 @@ handlers.drop = function(view)
   if not cur then
     return
   end
+  if cur.is_symlink and cur.stat_loaded == false then
+    cur.is_dir = fs.is_dir(cur.path)
+    cur.stat_loaded = true
+  end
   if cur.is_dir then
     if cur.is_root then
       if not fs.is_root(cur.path) then
@@ -240,6 +249,10 @@ handlers.open_directory = function(view)
   if not cur then
     return
   end
+  if cur.is_symlink and cur.stat_loaded == false then
+    cur.is_dir = fs.is_dir(cur.path)
+    cur.stat_loaded = true
+  end
   if cur.is_root then
     if not fs.is_root(cur.path) then
       do_cd(view, fs.dirname(cur.path), cur.path)
@@ -256,6 +269,10 @@ handlers.open_or_close_tree = function(view)
   end
   if cur.is_root then
     return
+  end
+  if cur.is_symlink and cur.stat_loaded == false then
+    cur.is_dir = fs.is_dir(cur.path)
+    cur.stat_loaded = true
   end
   if cur.is_dir then
     view.tree:toggle_expand(cur.path)
@@ -784,6 +801,11 @@ handlers.yank_path = function(view, modifier)
   local text = table.concat(out, "\n")
   pcall(fn.setreg, '"', text)
   pcall(fn.setreg, "+", text)
+  if next(view.tree.selected) ~= nil then
+    local cur = view:get_current_item()
+    view.tree:clear_selection()
+    view:render(cur and cur.path or nil)
+  end
   notify("Yanked: " .. text)
 end
 
@@ -797,6 +819,12 @@ handlers.toggle_columns = function(view, cols)
     view.columns = target_cols
   end
   local cur = view:get_current_item()
+  local want_fast = not view:needs_stat()
+  local need_refresh = (not want_fast) and (view.tree.fast_stat == true)
+  view.tree.fast_stat = want_fast
+  if need_refresh then
+    view.tree:refresh()
+  end
   view:render(cur and cur.path or nil)
 end
 
@@ -836,6 +864,7 @@ handlers.sort = function(view, arg)
     end
   end
 
+  view.tree.fast_stat = not view:needs_stat()
   view:render(keep_path)
   local arrow = view.tree.sort_order == "desc" and "↓" or "↑"
   notify(string.format("Sorted by %s (%s %s)", view.tree.sort, view.tree.sort_order, arrow))
@@ -855,7 +884,16 @@ handlers.print = function(view)
   end
   local info = cur.path
   if not cur.is_dir then
-    info = string.format("%s  (%s, %s)", cur.path, vim.trim(fs.format_size(cur.size)), fs.format_time(cur.mtime))
+    local sz, mt = cur.size, cur.mtime
+    if cur.stat_loaded == false then
+      local st = vim.uv.fs_lstat(cur.path)
+      if st then
+        sz = st.size or 0
+        mt = (st.mtime and st.mtime.sec) or 0
+        cur.size, cur.mtime, cur.stat_loaded = sz, mt, true
+      end
+    end
+    info = string.format("%s  (%s, %s)", cur.path, vim.trim(fs.format_size(sz)), fs.format_time(mt))
   end
   notify(info)
 end

@@ -111,6 +111,56 @@ function View:cancel_dir_size_jobs()
   self._dir_size_pending = {}
   self._dir_size_running = 0
   self._dir_size_gen = (self._dir_size_gen or 0) + 1
+  self._symlink_gen = (self._symlink_gen or 0) + 1
+  self._symlink_pending = {}
+end
+
+---@return boolean
+function View:needs_stat()
+  for _, c in ipairs(self.columns or {}) do
+    if c == "size" or c == "time" then
+      return true
+    end
+  end
+  return self.tree and (self.tree.sort == "size" or self.tree.sort == "time") or false
+end
+
+function View:_hydrate_symlinks_async()
+  local gen = self._symlink_gen or 0
+  self._symlink_pending = self._symlink_pending or {}
+  for _, item in ipairs(self.tree.items) do
+    if item.is_symlink and item.stat_loaded == false and not self._symlink_pending[item.path] then
+      local p = item.path
+      self._symlink_pending[p] = true
+      vim.uv.fs_stat(p, function(err, st)
+        vim.schedule(function()
+          if (self._symlink_gen or 0) ~= gen or not api.nvim_buf_is_valid(self.bufnr) then
+            return
+          end
+          self._symlink_pending[p] = nil
+          local changed = false
+          for _, node in ipairs(self.tree.items) do
+            if node.path == p then
+              local is_dir = (not err and st ~= nil and st.type == "directory")
+              local is_broken = (err ~= nil or st == nil)
+              if node.is_dir ~= is_dir or node.is_broken_symlink ~= is_broken then
+                changed = true
+              end
+              node.is_dir = is_dir
+              node.is_broken_symlink = is_broken
+              node.stat_loaded = true
+              if is_dir then
+                node.file_type = "dir"
+              end
+            end
+          end
+          if changed then
+            self:_schedule_dir_size_redraw()
+          end
+        end)
+      end)
+    end
+  end
 end
 
 function View:clear_dir_size_cache()
@@ -318,7 +368,7 @@ local function format_icon(item, cfg)
     return ch, "LuafxDirectory"
   end
   if icfg.use_devicons ~= false and has_devicons then
-    local ext = fn.fnamemodify(item.name, ":e")
+    local ext = item.name:match(".+%.([^.]+)$") or ""
     local icon, icon_hl = devicons.get_icon(item.name, ext, { default = true })
     if icon and icon ~= "" then
       return icon, icon_hl
@@ -491,6 +541,7 @@ function View:render(preserve_path)
     if row then
       self:set_cursor_row(row)
       self:ensure_dir_sizes()
+      self:_hydrate_symlinks_async()
       return
     end
   end
@@ -499,6 +550,7 @@ function View:render(preserve_path)
     self:set_cursor_row(#items)
   end
   self:ensure_dir_sizes()
+  self:_hydrate_symlinks_async()
 end
 
 ---@param view LuafxView
@@ -664,6 +716,7 @@ function M.open(opts)
       existing.columns = config.parse_columns(opts.columns)
       existing.default_columns = vim.deepcopy(existing.columns)
     end
+    existing.tree.fast_stat = not existing:needs_stat()
     if opts.sort then
       existing.tree:set_sort(opts.sort, opts.sort_order)
     elseif opts.sort_order and opts.sort_order ~= existing.tree.sort_order then
@@ -706,6 +759,16 @@ function M.open(opts)
     show_symlink_target = cfg.show_symlink_target == true
   end
 
+  local cols_need_stat = false
+  for _, c in ipairs(cols) do
+    if c == "size" or c == "time" then
+      cols_need_stat = true
+      break
+    end
+  end
+  local init_sort = opts.sort or cfg.sort
+  local fast_stat = (not cols_need_stat) and (init_sort ~= "size") and (init_sort ~= "time")
+
   local view = setmetatable({
     name = name,
     bufnr = bufnr,
@@ -722,9 +785,10 @@ function M.open(opts)
     tree = Tree.new(root, {
       show_ignored = show_ignored,
       ignored_patterns = cfg.ignored_patterns,
-      sort = opts.sort or cfg.sort,
+      sort = init_sort,
       sort_order = opts.sort_order or cfg.sort_order,
       sort_dirs_first = opts.sort_dirs_first ~= nil and opts.sort_dirs_first or cfg.sort_dirs_first,
+      fast_stat = fast_stat,
     }),
     last_action = nil,
     cursor_history = {},
@@ -734,6 +798,8 @@ function M.open(opts)
     _dir_size_running = 0,
     _dir_size_gen = 0,
     _dir_size_timer = nil,
+    _symlink_gen = 0,
+    _symlink_pending = {},
   }, View)
 
   views_by_buf[bufnr] = view

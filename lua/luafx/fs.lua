@@ -144,8 +144,15 @@ local function is_ignored(name, patterns)
   return false
 end
 
+---@param name string
+---@return string
+local function ext_of(name)
+  local ext = name:match(".+%.([^.]+)$")
+  return ext and ext:lower() or ""
+end
+
 ---@param dir string
----@param opts? { show_ignored?: boolean, ignored_patterns?: string[], sort?: string, sort_order?: "asc"|"desc", sort_dirs_first?: boolean, dir_sizes?: table<string, integer> }
+---@param opts? { show_ignored?: boolean, ignored_patterns?: string[], sort?: string, sort_order?: "asc"|"desc", sort_dirs_first?: boolean, dir_sizes?: table<string, integer>, fast?: boolean }
 ---@return LuafxFsEntry[]
 ---@return string?
 function M.scandir(dir, opts)
@@ -158,6 +165,7 @@ function M.scandir(dir, opts)
 
   local show_ignored = opts.show_ignored == true
   local patterns = opts.ignored_patterns or { "^%." }
+  local fast = opts.fast == true
   local entries = {}
 
   while true do
@@ -167,36 +175,77 @@ function M.scandir(dir, opts)
     end
     if show_ignored or not is_ignored(name, patterns) then
       local full = M.join(norm_dir, name)
-      local lstat = uv.fs_lstat(full)
-      local is_symlink = (ftype == "link") or (lstat ~= nil and lstat.type == "link")
-      local stat = is_symlink and uv.fs_stat(full) or lstat
-      local is_broken = is_symlink and (stat == nil)
-      local symlink_target = nil
-      if is_symlink then
-        symlink_target = uv.fs_readlink(full)
+      if fast and (ftype == "file" or ftype == "directory") then
+        -- Fast path: use readdir d_type directly with zero per-entry stat syscalls
+        -- (avoids blocking on Samba/CIFS mount points or 10k-file directories).
+        local is_dir = ftype == "directory"
+        local ext = is_dir and "" or ext_of(name)
+        local cached_size = is_dir and opts.dir_sizes and opts.dir_sizes[full] or 0
+        entries[#entries + 1] = {
+          name = name,
+          path = full,
+          is_dir = is_dir,
+          is_symlink = false,
+          is_broken_symlink = false,
+          symlink_target = nil,
+          is_executable = false,
+          is_readonly = false,
+          size = cached_size,
+          mtime = 0,
+          file_type = is_dir and "dir" or (ext ~= "" and ext or "file"),
+          stat_loaded = false,
+        }
+      elseif fast and ftype == "link" then
+        -- Read symlink target locally without stat'ing the target (safe for SMB symlinks);
+        -- View hydrates is_dir / is_broken_symlink asynchronously on libuv's threadpool.
+        local symlink_target = uv.fs_readlink(full)
+        entries[#entries + 1] = {
+          name = name,
+          path = full,
+          is_dir = false,
+          is_symlink = true,
+          is_broken_symlink = false,
+          symlink_target = symlink_target,
+          is_executable = false,
+          is_readonly = false,
+          size = 0,
+          mtime = 0,
+          file_type = "link",
+          stat_loaded = false,
+        }
+      else
+        local lstat = uv.fs_lstat(full)
+        local is_symlink = (ftype == "link") or (lstat ~= nil and lstat.type == "link")
+        local stat = is_symlink and uv.fs_stat(full) or lstat
+        local is_broken = is_symlink and (stat == nil)
+        local symlink_target = nil
+        if is_symlink then
+          symlink_target = uv.fs_readlink(full)
+        end
+
+        local effective = stat or lstat
+        local is_dir = (stat ~= nil and stat.type == "directory") or (not is_symlink and ftype == "directory")
+        local mode = effective and effective.mode or 0
+        local is_exec = (not is_dir) and (bit.band(mode, 73) ~= 0) -- 0111
+        local is_ro = (not M.is_windows()) and (bit.band(mode, 146) == 0) -- 0222
+        local ext = is_dir and "" or ext_of(name)
+
+        local cached_size = is_dir and opts.dir_sizes and opts.dir_sizes[full] or nil
+        entries[#entries + 1] = {
+          name = name,
+          path = full,
+          is_dir = is_dir,
+          is_symlink = is_symlink,
+          is_broken_symlink = is_broken,
+          symlink_target = symlink_target,
+          is_executable = is_exec,
+          is_readonly = is_ro,
+          size = cached_size or (effective and effective.size or 0),
+          mtime = (effective and effective.mtime and effective.mtime.sec) or 0,
+          file_type = is_dir and "dir" or (is_symlink and "link" or (ext ~= "" and ext or "file")),
+          stat_loaded = true,
+        }
       end
-
-      local effective = stat or lstat
-      local is_dir = (stat ~= nil and stat.type == "directory") or (not is_symlink and ftype == "directory")
-      local mode = effective and effective.mode or 0
-      local is_exec = (not is_dir) and (bit.band(mode, 73) ~= 0) -- 0111
-      local is_ro = (not M.is_windows()) and (bit.band(mode, 146) == 0) -- 0222
-      local ext = is_dir and "" or (fn.fnamemodify(name, ":e"):lower())
-
-      local cached_size = is_dir and opts.dir_sizes and opts.dir_sizes[full] or nil
-      entries[#entries + 1] = {
-        name = name,
-        path = full,
-        is_dir = is_dir,
-        is_symlink = is_symlink,
-        is_broken_symlink = is_broken,
-        symlink_target = symlink_target,
-        is_executable = is_exec,
-        is_readonly = is_ro,
-        size = cached_size or (effective and effective.size or 0),
-        mtime = (effective and effective.mtime and effective.mtime.sec) or 0,
-        file_type = is_dir and "dir" or (is_symlink and "link" or (ext ~= "" and ext or "file")),
-      }
     end
   end
 
